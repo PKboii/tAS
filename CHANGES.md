@@ -1,0 +1,223 @@
+# Trap Audit System — NFC linking + sync fixes
+
+Two archives at the repository root contain **only the changed files**, with their
+original folder structure preserved:
+
+| Archive | Contents |
+|---|---|
+| `trap-audit-app-changed-files.zip` | Flutter app — 10 files (9 changed, 1 new) |
+| `trap-audit-backend-changed-files.zip` | Spring Boot backend — 3 files |
+
+To apply, extract each archive over the corresponding project folder and rebuild.
+
+---
+
+## 1. NFC: tapping a tag did nothing and no UID was ever captured
+
+### Root cause
+
+The project depends on `nfc_manager: ^4.1.0` (resolves to 4.4.x), but
+`lib/services/nfc_service.dart` was written against the **3.x** API:
+
+* `NfcManager.instance.isAvailable()` **does not exist in 4.x**. It threw,
+  the `catch` swallowed it, and `isAvailable` always returned `false` — so every
+  scan bailed out with "NFC not available on this device" before the reader was
+  even started.
+* `NfcTag.data` is an opaque `Object` (a Pigeon `TagPigeon`) in 4.x, **not** a
+  `Map<String, dynamic>`. Every `data['nfca']['identifier']` lookup failed, so
+  even a successful tap produced `null` and the UI said "scan cancelled".
+
+### Fix (`lib/services/nfc_service.dart`)
+
+* Availability is read with `NfcManager.instance.checkAvailability()` and mapped
+  to a real message: *unsupported* / *NFC turned off* / *reader busy* / *timeout* /
+  *tag detected but UID unreadable*. No more silent "cancelled".
+* UID extraction now uses the 4.x tag wrappers, in order:
+  1. `NfcTagAndroid.from(tag)!.id` — Android, covers NFC-A/B/F/V, Mifare, IsoDep
+  2. `MiFareIos.from(tag)?.identifier` — iOS ISO 14443
+  3. `Iso15693Ios.from(tag)?.identifier` — iOS ISO 15693
+* UID is emitted as upper-case hex with no separators, and
+  `NfcService.normalizeTagId()` cleans up UIDs that arrive as `A1:B2:C3`.
+* `readTag()` returns a typed `NfcReadResult` (uid + reason). `readTagId()` is
+  kept as a thin wrapper so other screens keep working.
+* A stale session from a previous screen is cleared before retrying.
+
+### Linking behaviour (`lib/services/nfc_tap_handler.dart` — new)
+
+One shared resolver used by every NFC entry point:
+
+1. local SQLite (`traps.nfc_tag_id`, case-insensitive, normalised)
+2. server `GET /api/traps/by-nfc/{uid}` — so a tag linked on another device opens
+   immediately, even if it has not been pulled yet
+3. nothing found → caller shows **Register Now** with the scanned UID pre-filled
+
+The trap fleet icon and the inspection screen both call this now; previously each
+screen had its own copy of the lookup with different bugs.
+
+**Bug fixed along the way:** the server lookup cached the trap with
+`trapRepository.create()`. A trap that already existed locally made that INSERT
+throw a UNIQUE violation; the exception was swallowed and the screen reported
+"Tag Not Registered" **for a tag that was linked**. It now uses `upsert()`, and a
+successful server lookup still opens the trap even if caching fails.
+
+`RegisterTrapScreen` also refuses a UID that is already linked to another trap
+(the server rejects that push, which used to leave the trap stuck forever).
+
+---
+
+## 2. Online sync: edits reappeared / reverted
+
+### Root cause
+
+`SyncApiRepository` always sent `version: 0` with every change, while the server
+applies last-write-wins using `clientVersion < server.getVersion()`:
+
+```
+server row version = 1
+client sends version 0  →  0 < 1  →  "conflict"  →  server copy wins
+```
+
+So **after the first successful push, no edit to that record could ever be
+saved** — the server restored its own copy and the client marked the change as
+synced and deleted nothing. It looked like edits "did not stick".
+
+### Fix
+
+* `app_database.dart`: every master table now has `server_version`, and the
+  outbox has `entity_version` (schema v3, additive migration — no data loss).
+* `sync_api_repository.dart`: the push reads the row's **current** version at push
+  time (not the value captured when the change was queued), so two offline edits
+  to the same row are pushed in order and both apply.
+* Push results are read with the **real key names**. The backend serialises
+  `server_version` / `error_message`, while the client was reading
+  `serverVersion` / `errorMessage` — every error message was `null`.
+* On `ok` the returned `server_version` is stored on the row.
+* A migration reset of `last_sync_at_ms` forces one full pull so upgraded
+  installs get real version numbers (otherwise their cached rows would still say
+  version 0 and their next edit would conflict once).
+
+### Fixed: inspections never synced
+
+The payload sent `inspection.inspectionTime.toIso8601String()`, which produces a
+local timestamp with no offset (`2026-11-30T11:17:00.123`). The backend parses it
+with `Instant.parse()`, which **requires** `Z` or an offset — it threw for every
+single inspection. Now sent as `.toUtc().toIso8601String()`.
+
+### Fixed: trap edits never synced
+
+`installation_date` was sent as a full ISO timestamp while the backend parses
+`java.time.LocalDate`. `LocalDate.parse` threw, so every trap edit failed on the
+server and retried forever. Now sent as a date only (`YYYY-MM-DD`). The register
+form now sends this field too.
+
+---
+
+## 3. Online sync: records silently missing on a device
+
+### Root cause (backend)
+
+`SyncEngine.pull()` built the response and stamped `server_time` with
+`Instant.now()` **after** running the queries. Any row written between the query
+and the response was newer than the cursor the client stored — so that client
+never received it, and only a full re-sync recovered it.
+
+### Fix
+
+`serverTime` is now the moment the query **started**. Records written after that
+instant are re-sent on the next pull (upserts are idempotent).
+
+The client also rewinds its cursor by 5 seconds (`pullOverlapSeconds`) because
+the server filter is strict `updated_at > since`, so a row written at exactly the
+cursor instant would otherwise be skipped forever.
+
+---
+
+## 4. Local database: what happens to it after sync (your question)
+
+**The queue is emptied; the master data is not — and that is deliberate.**
+
+* `sync_queue` is an **outbox**, not a log. Each entry is **deleted** the moment
+  the server acknowledges it. Before this change, acknowledged rows stayed in
+  `sync_queue` forever with `status='synced'`, so the table grew without bound and
+  every `INSERT` scanned it.
+* Any legacy `synced` rows are pruned after each pull (`AppDatabase.pruneSyncedQueue`).
+* Failed entries retry, but only up to `maxPushAttempts` (10). Past that they are
+  parked as `dead` instead of being retried on every sync forever.
+* `customers / sites / traps / inspections / audits` are **kept** — they are the
+  offline cache the app reads from. Deleting them after sync would break the
+  app the moment the network drops. Only rows the server reports as deleted are
+  removed locally.
+* "Force Full Re-Sync" in Settings still resets the cursor and re-downloads
+  everything; it merges, it does not wipe.
+
+### Fixed: pull used to destroy records
+
+`INSERT OR REPLACE` is implemented in SQLite as DELETE-then-INSERT. With
+`PRAGMA foreign_keys = ON` that DELETE **cascaded**, so refreshing a customer
+wiped its sites, traps and inspections ("sites and traps disappear after editing a
+customer"). All upserts are now UPDATE-then-INSERT by primary key, which never
+deletes a row. Foreign keys are disabled only for the bulk pull, to tolerate a
+child arriving before its parent.
+
+### Fixed: pull could overwrite unsynced work
+
+If a push failed, the following pull used to replace the local row with the
+server's copy and the local edit was lost. The pull now skips any entity that
+still has a pending outbox entry; it is re-pulled after its push succeeds.
+
+### Fixed: deleted records resurrected
+
+A conflict whose server payload had `deletedAt` set used to be upserted back into
+SQLite. It is now deleted locally instead.
+
+---
+
+## 5. Other sync fixes
+
+* **Queue id collisions.** `sync_<millis>_<entityId>` collided when two edits to
+  the same record happened in the same millisecond; the second `INSERT` threw and
+  the change vanished. Now a UUID.
+* **Dropped sync requests.** `SyncService.syncNow()` returned `0` if a sync was
+  already running, so a save made during a sync waited for the next manual
+  trigger. It now sets a re-run flag and the running loop repeats.
+* **Background sync.** A 5-minute opportunistic flush was added (skipped while
+  logged out) so changes from other devices arrive without pull-to-refresh.
+* **Queue ordering.** `ORDER BY queued_at, rowid` keeps a create ahead of the
+  update that follows it.
+* **Device id.** The push body now uses `DeviceIdService`, the same id the
+  `X-Device-Id` header carries, instead of an independently generated value.
+
+---
+
+## 6. Backend fixes
+
+| File | Change |
+|---|---|
+| `sync/SyncEngine.java` | Each pushed change now runs through `TransactionTemplate`. It called its own `@Transactional` method on `this`, which bypasses the Spring proxy — **no transaction was ever started**, so a failure mid-change left a half-written record that was then re-pushed. |
+| `sync/SyncEngine.java` | `pull()` cursor = query start (see §3). |
+| `sync/SyncEngine.java` | New guards: an NFC UID or a `trap_id` already used by another active trap returns a clear `error` result instead of a silent failure. V6 dropped the DB UNIQUE indexes, so these checks were missing entirely. |
+| `sync/SyncEngine.java` | New `errorResult(...)` helper (the app now shows the message). |
+| `repository/TrapRepository.java` | `findByNfcTagIdIgnoreCase` returning a `List`. The old exact-match `Optional` threw `IncorrectResultSizeDataAccessException` when a duplicate UID existed. |
+| `controller/TrapController.java` | `/api/traps/by-nfc/{id}` uses the case-insensitive lookup — a UID scanned in a different case now resolves instead of 404. |
+
+---
+
+## Verification performed
+
+* `flutter analyze` (Flutter 3.50.1, after `flutter pub get`): **no errors in any
+  changed file.** The only remaining error in the project is pre-existing and
+  unrelated: `test/widget_test.dart` still references the old `MyApp` class.
+* `mvn -DskipTests compile` (JDK 17, Maven 3.9.9): **BUILD SUCCESS**.
+* Not verified: on-device NFC reading (no phone or NFC tag in this environment),
+  and no end-to-end sync run against a live backend/database. The NFC path is
+  fixed against the documented `nfc_manager` 4.4 API, but it needs a real tag to
+  confirm.
+
+## After you install the build
+
+1. Open the app once with the backend reachable and let the first sync finish
+   (it now runs a full pull because the cursor was reset by the DB migration).
+2. Tap the NFC icon → hold a tag to the back of the phone. It should either open
+   the linked trap or offer **Register Now** with the UID already filled in.
+3. Register that trap, then check the Settings → Sync line: it should go to
+   "All data is up to date" and stay there.
