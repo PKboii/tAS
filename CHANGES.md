@@ -221,3 +221,130 @@ SQLite. It is now deleted locally instead.
    the linked trap or offer **Register Now** with the UID already filled in.
 3. Register that trap, then check the Settings → Sync line: it should go to
    "All data is up to date" and stay there.
+
+---
+
+# Round 2 — validation, flows, reports and responsiveness audit
+
+Review pass across every screen and the backend. Every change below was
+compiled/analyzed (`flutter analyze` on Flutter 3.50.1, `mvn compile` on
+JDK 17) and the new unit tests pass (`flutter test`).
+
+## 1. Trap creation from a site now pre-fills customer + site
+
+**Problem.** Opening Register Trap from *Customer → Sites → Traps → +* passed
+only `siteId`. Step 1 required a customer AND a site, but only the site was
+pre-set — and picking the customer cleared the site again. The user had to
+re-enter details they had already navigated through.
+
+**Fix** (`register_trap_screen.dart`):
+- `_loadSitePrefill()` resolves the site, then pre-selects **both** customer
+  and site.
+- Both dropdowns stay editable — a short hint tells the user the values were
+  pre-filled and can be changed.
+- If the site was deleted in the meantime, the selection is cleared so
+  validation asks for a new one instead of saving against a dead site.
+- Direct *Traps → +* (no site) is unchanged: empty dropdowns, the same menu
+  and order as before.
+
+**Also added:** duplicate `Trap ID` guard inside the same site (was silently
+allowed, producing two rows with the same identifier in reports).
+
+## 2. Audit ↔ inspection linkage (audits were always empty)
+
+**Problem.** `Inspection.auditId` was never set, so `forAudit()` always
+returned nothing: an audit's "Inspections" list stayed empty however many
+traps were inspected. Audit reports could not be grouped by audit.
+
+**Fix** (`inspection_details_screen.dart`): on load, the trap's site is
+checked for an **in-progress audit**; the inspection is attached to it (and
+the header shows `Audit: AUDIT-2026-0001`, or "No active audit — saved as an
+ad-hoc inspection"). The audit detail list now watches a provider, so it
+refreshes when you return to it.
+
+## 3. "8 of 10 traps inspected" — coverage is now explicit
+
+- **Audit detail** (`audit_detail_screen.dart`): new coverage card —
+  `8 of 10 traps inspected`, progress bar, and the trap IDs that were missed.
+- **Reports** (`report_service.dart`, `generate_report_screen.dart`):
+  - Excel/PDF now list every trap in scope; traps without an inspection in
+    the date range appear as rows marked **Not Inspected** (they were simply
+    missing before, so an 8-row report looked complete).
+  - Summary line/cells: *Traps in scope • Inspected • Not inspected • OK •
+    Failed • Needs review*.
+  - Report sharing asks for confirmation when coverage is incomplete and
+    names the missing trap IDs.
+  - Scope bug fixed: with a site selected, "traps in scope" used **all**
+    traps instead of that site's traps.
+  - Dates: start-after-end is rejected instead of producing an empty report.
+  - Filename no longer contains a stray backslash (`TrapAudit_X_Y\_range`).
+
+## 4. Broken buttons / flows fixed
+
+| Where | Issue | Fix |
+|---|---|---|
+| All Sites | Tune/filter icon had `onPressed: () {}` (dead) | Opens a real customer filter sheet, shows an active-filter row with Clear |
+| Audit History (+) | `context.go('/audits/new?siteId=…')` without `customerId`, so Save always failed with "Site and customer are required"; `go` also removed the back stack | Uses `push`, and Start Audit resolves the customer from the site |
+| Start Audit | Screen never showed what it was auditing | Scope card with site + customer (or a clear warning) |
+| Audit status | Mark Complete / Sign Off / Re-open only changed the local DB — the next pull reverted it | Enqueues an `audit` update (snake_case status) and syncs |
+| Edit Trap | Application/Priority dropdowns used different values (`steam`, `high`) than Register (`Steam Main`, `High`) → `DropdownButton` "exactly one item" assertion crash when editing such a trap | Same vocabulary as Register, unknown legacy values treated as unset; Trap Type is a dropdown |
+| Edit Trap | Duplicate NFC tag not checked before save | Same guard as Register (excluding the trap itself) |
+| Edit Trap | `TextEditingController` created inside `build()` for NFC/Trap Type | Proper controllers, updated on scan/unlink |
+| Backend | `photo_path` (the uploaded photo URL the app sends) was ignored — inspections reached the server without their photo | `SyncEngine` now maps `photo_path` to `photoUrl` |
+
+## 5. Validation
+
+- **New Customer:** Industry was marked required but never validated (Form
+  only covers text fields) — now blocked with a clear message.
+- **Register Trap:** numeric fields were already validated on save; also now
+  rejects duplicate trap IDs per site.
+- **Inspection:** numeric checks for Inlet/Outlet/Surface temperature
+  (validators don't run — the screen has no `Form`), and both inlet/outlet
+  are required before submitting.
+- **Create/Edit Site and Customer:** unchanged (already validated).
+- Removed ~10 dead/unused imports, fixed `Future<int>.catchError` handlers
+  that returned nothing, replaced unused `ref.refresh(...)` with
+  `ref.invalidate(...)`, and de-duplicated an import — `flutter analyze` is
+  now clean apart from style infos (`withOpacity`, deprecated `material.dart`
+  alias).
+
+## 6. Bottom navigation
+
+Bottom nav is present on Customer Directory, All Sites, Trap Fleet,
+Inspection, Generate Report, Settings **and now Audit History / Audit
+Detail** (previously hidden there). It stays hidden only on data-entry
+screens that are pushed with an explicit back arrow (Register Trap, Edit
+Trap, Start Audit, Create/Edit Site, Create/Edit Customer) so a half-filled
+form is not abandoned by a tab tap.
+
+## 7. Responsiveness
+
+- All Sites: the three action chips (Traps / Audits / Start Audit) were a
+  fixed `Row` and overflowed on ~320 dp phones — now a `Wrap` that reflows.
+- Everything else was checked for unbounded `Row`s: paired form fields use
+  `Expanded`, report presets use `Flexible` labels, list rows use
+  `Expanded`/ellipsis. No further layout changes were needed.
+
+## 8. Missing asset / build blocker
+
+`pubspec.yaml` declares `assets/images/`, but that directory was not in the
+uploaded source, so Flutter rejects the asset declaration and the build fails
+("unable to find directory entry in pubspec.yaml"). Added
+`assets/images/README.txt` so the directory exists, and the login logo now
+falls back to an icon (`errorBuilder`) instead of a red "Unable to load
+asset" box. **Drop the real `logo1.png` into `assets/images/`.**
+
+## 9. Stale test replaced
+
+`test/widget_test.dart` was the default Flutter counter template referencing
+a non-existent `MyApp` — it was the only analyzer *error* and any
+`flutter test` run failed. Replaced with `test/form_validators_test.dart`,
+which tests the shared validators: `All tests passed!`.
+
+## Not verified here
+
+- No phone/NFC tag, so tapping a physical tag and the on-device camera/photo
+  path were not exercised.
+- No live backend/database, so end-to-end push/pull, audit linkage in the
+  database and generated Excel/PDF files were not opened on a device —
+  only compiled and unit-tested.
