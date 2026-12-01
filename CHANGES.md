@@ -348,3 +348,51 @@ which tests the shared validators: `All tests passed!`.
 - No live backend/database, so end-to-end push/pull, audit linkage in the
   database and generated Excel/PDF files were not opened on a device —
   only compiled and unit-tested.
+
+---
+
+# Round 3 — the two bugs reported on 2026-12-01
+
+## 1. `Text 'null' could not be parsed at index 0` on every trap push
+
+**Symptom.** Registering a trap saved it locally, but the backend logged
+`Failed to process change: trap <id> - Text 'null' could not be parsed at index 0`
+every few seconds and the trap never reached the server.
+
+**Cause.** Optional dates are sent as JSON `null` when the user leaves them
+blank (`"installation_date": null`). Jackson's `p.has("installation_date")` is
+**true** for an explicit JSON null, and `asText()` on a NullNode returns the
+literal text `"null"`, so `java.time.LocalDate.parse("null")` threw and the
+whole change was rejected (the trap stayed queued and retried forever). The
+same pattern existed for `inspection_time` and `audit_date`.
+
+**Fix** (`SyncEngine.java`): new `hasText(node, field)` helper — present, not
+null, not blank, and not the literal `"null"` — used for `installation_date`,
+`inspection_time` and `audit_date`. A blank date now means "no date" instead of
+failing the push.
+
+## 2. Customer card shows `0 Traps` even with a trap registered
+
+**Cause.** `customerStatsProvider` is a cached `FutureProvider` that feeds the
+Sites / Traps / Inspections numbers on the customer card. Creating a site
+invalidated it, but creating, editing or deleting a trap never did — so the card
+kept the values from when it was first built (Sites = 1, Traps = 0) until the app
+was restarted.
+
+**Fix.** `customerStatsProvider` is now invalidated wherever trap data changes,
+and on the refresh paths that can pull traps in from the server:
+`register_trap_screen.dart`, `edit_trap_screen.dart`, `trap_fleet_screen.dart`
+(delete — also `siteStatsProvider` for the site card) and
+`customer_directory_screen.dart` (quick sync + pull-to-refresh).
+`settings_screen.dart` (Force Full Re-Sync) refreshes both stats providers.
+
+## Verification
+
+* `flutter analyze` (Flutter 3.50.1, after `flutter pub get`): **0 errors,
+  0 warnings** — 48 style infos only (`withOpacity`, deprecated
+  `material.dart` alias).
+* `flutter test`: **All tests passed!**
+* `mvn -DskipTests compile` (JDK 17, Maven 3.9.9): **BUILD SUCCESS**.
+* Not verified: a live push against your backend. That the retried trap now
+  succeeds follows from the parse fix, but it was not observed against a
+  running server here.
