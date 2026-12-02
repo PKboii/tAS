@@ -396,3 +396,43 @@ and on the refresh paths that can pull traps in from the server:
 * Not verified: a live push against your backend. That the retried trap now
   succeeds follows from the parse fix, but it was not observed against a
   running server here.
+
+---
+
+# Round 4 — Android's own NFC tag screen opening while scanning
+
+**Symptom.** While linking/saving a tag, Android's system tag screen ("New tag
+collected" / the built-in NFC tag app) opened over the trap form.
+
+**Cause.** `NfcService.readTag()` closed our reader session the instant it got
+the UID. The tag is still resting on the phone at that moment, and Android
+hands any tag to its own tag app as soon as no app owns the field — so the
+system screen appeared right after our read, while the user was still on the
+trap page. The manifest intent filters were already removed, so this was not a
+deep-link problem; it was our session being stopped too early.
+
+**Fix (app side only, small).**
+`lib/services/nfc_service.dart`
+* One reader session (`startSession` → Android `enableReaderMode`) is now kept
+  open on Android and is never stopped when a tag is discovered. While reader
+  mode owns the field the OS does not dispatch the tag to its own app.
+* `readTag()` just waits for the next tag from that shared session
+  (`_pendingRead`); a tap with no scan in progress is ignored.
+* `ensureListening()` starts the session if needed, `refreshSession()`
+  reopens it after the app returns to the foreground, `stopSession()` closes
+  it when the app goes to the background.
+* iOS keeps one session per read (it has no system tag app and shows its own
+  scanning sheet), so behaviour there is unchanged.
+
+`lib/main.dart`
+* `AppLifecycleListener`: `onPause` → `stopSession()`,
+  `onResume` → `refreshSession()`, so the session is alive exactly while the
+  app is in the foreground.
+
+## Verification
+
+* `flutter analyze` (Flutter 3.50.1, `--no-pub`): **0 errors, 0 warnings**
+  (48 style infos, unchanged).
+* `flutter test`: **All tests passed!** (6 tests)
+* Not verified here: a physical tag on a phone, so the system tag screen
+  disappearing was not observed on-device.
