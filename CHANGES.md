@@ -436,3 +436,79 @@ deep-link problem; it was our session being stopped too early.
 * `flutter test`: **All tests passed!** (6 tests)
 * Not verified here: a physical tag on a phone, so the system tag screen
   disappearing was not observed on-device.
+
+---
+
+# Round 5 — 212206
+
+## 1. Sites pre-filled from a customer
+* `create_site_screen.dart` accepts an optional `customerId`; when it is
+  present the Customer dropdown is pre-selected (still editable) and an info
+  line explains where it came from.
+* `all_sites_screen.dart` passes the active customer filter to the new-site
+  form (`?customerId=…`). With no filter the form still opens empty — the
+  second flow is unchanged.
+* `app_router.dart` forwards `customerId` to `CreateSiteScreen`.
+
+## 2. NFC linking on step 1 of Register Trap
+* The "NFC Tag Linking" card moved from step 4 to step 1, directly above the
+  **Trap ID** field.
+* New **Additional Tag ID** field right below it. The value can be typed by
+  hand and is also read from the tag: `nfc_service.dart` now decodes the tag's
+  NDEF text record (`NdefAndroid.cachedNdefMessage`, UTF-8 and UTF-16) and the
+  scan fills the field. Switching off NFC/NDEF text leaves the typed value.
+* New `tag_extra_id` column end-to-end: `Trap.tagExtraId`, sqflite schema v4
+  (additive migration), trap repository, sync payload, backend
+  `Trap.tagExtraId`, `SyncEngine.updateTrapFromPayload` and migration
+  `V7__add_trap_tag_extra_id.sql`.
+
+## 3. Reports
+* `report_service.dart`
+  * Audit-aware columns: **Audit No., Audit Status, Audit Date** in both
+    Excel and PDF. Inspections with no audit read "No audit".
+  * Audit reports (`audit:` supplied) contain only that audit's inspections,
+    no "Not Inspected" padding rows and no date range in the title.
+  * Coverage summary is consistent between the sheet and the PDF; title merge
+    range follows the real column count.
+  * Inspections whose trap is outside the selected scope are dropped, so no
+    row can appear with a blank Trap ID.
+  * New `open(file)` (open_filex) plus the existing `share(file)`.
+* `generate_report_screen.dart`
+  * Customer → Site → **Audit (completed only)**. In-progress audits are never
+    listed; only `completed` / `signed_off` audits can be reported.
+  * Selecting an audit hides the whole Date Range section and states that the
+    audit defines the window.
+  * Format choice (PDF / Excel) and two actions: **Download & Open** and
+    **Download & Share**.
+  * Start date is normalised to 00:00 so the first day of a preset is not
+    silently cut off.
+
+## 4. In-app back buttons
+* `AppScaffold` now uses `context.canPop() ? context.pop() :
+  context.go('/customers')`. `Navigator.maybePop` was a no-op under go_router,
+  which is why every AppBar back button did nothing.
+
+## 5. "Simulate Reading (POC)"
+* Button stays on the screen but is permanently disabled (`disabled: true`,
+  `onPressed: null`); the simulate method was removed.
+
+## 6. Breadcrumbs
+* New `app_breadcrumbs.dart` widget (`AppCrumb` + horizontally scrollable
+  trail) rendered under the app bar from `AppScaffold.breadcrumbs`.
+* Wired with real navigation on: All Sites, Trap Fleet, Register Trap, Edit
+  Trap, Inspection Details, Audit History, Audit Detail, Start Audit,
+  Generate Report, Settings, New/Edit Customer, Create/Edit Site.
+
+## DB scripts for the VM
+* `db/vm_install_trap_audit.sql` — consolidated fresh-install schema
+  (V1..V7 merged, `trap_audit` database, all tables/indexes, admin seed,
+  `tag_extra_id`, no UNIQUE on soft-deleted trap IDs). Also shipped inside the
+  zip.
+
+## Verification
+* `flutter analyze --no-pub` (Flutter 3.50.1): **0 errors, 0 warnings**
+  (50 style infos).
+* `flutter test`: **All tests passed!** (6 tests).
+* Not verified here: no phone/NFC tag, no VM database and no backend build
+  (JDK/Maven not installed in this session), so the on-device scan, the
+  generated Excel/PDF and the SQL script were not executed.
