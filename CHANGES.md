@@ -512,3 +512,52 @@ deep-link problem; it was our session being stopped too early.
 * Not verified here: no phone/NFC tag, no VM database and no backend build
   (JDK/Maven not installed in this session), so the on-device scan, the
   generated Excel/PDF and the SQL script were not executed.
+
+---
+
+# Round 6 — "Additional Tag ID" is now the Trap Name
+
+The field added in Round 5 now carries the **trap's name** instead of an extra
+ID: same text that is typed or read from the tag, new label, and it is stored
+as `trap_name` on both sides. One archive at the repository root contains
+**every file changed since the start of Round 5 plus this round**:
+`2122026 final changes.zip`.
+
+## App
+* `register_trap_screen.dart` — the box right below **Trap ID** is now
+  **Trap Name** (`_trapNameCtrl`). It is still filled from the NFC tag's NDEF
+  text record on scan, a typed value is kept when the tag has no text, and it
+  is sent to the server as `trap_name`.
+* `edit_trap_screen.dart` — **Trap Name** field added under the NFC/location
+  block so a name can be corrected later; saved locally and pushed as
+  `trap_name`.
+* `entities.dart` — `Trap.tagExtraId` → `Trap.trapName`.
+* `app_database.dart` — sqflite `schemaVersion` **4 → 5**: `traps.trap_name`,
+  with an upgrade that copies any existing `tag_extra_id` value across.
+* `trap_repository.dart` — reads/writes `trap_name`.
+* `sync_api_repository.dart` / `sync_repository.dart` — pull maps
+  `trapName`/`trap_name` (and legacy `tag_extra_id`) into `trap_name`; push
+  sends `trap_name`.
+
+## Backend
+* `Trap.java` — `tagExtraId` / `tag_extra_id` → `trapName` / `trap_name`
+  (`VARCHAR(255)`).
+* `SyncEngine.java` — `updateTrapFromPayload` reads `trap_name` and still
+  accepts `tag_extra_id`, so traps queued before this change keep their value.
+* New migration `V8__rename_trap_tag_extra_id_to_trap_name.sql` —
+  `ALTER TABLE traps CHANGE COLUMN tag_extra_id trap_name VARCHAR(255) NULL`
+  (keeps existing data; V7 stays untouched so Flyway checksums remain valid).
+
+## DB
+* `db/vm_install_trap_audit.sql` — fresh installs now create
+  `traps.trap_name VARCHAR(255)` with `idx_traps_trap_name` instead of
+  `tag_extra_id`. Databases already installed from Round 5 only need:
+  `ALTER TABLE traps CHANGE COLUMN tag_extra_id trap_name VARCHAR(255) NULL;`
+
+## Verification
+* `flutter analyze --no-pub` (Flutter 3.50.1): **0 errors, 0 warnings**
+  (50 style infos).
+* `flutter test`: **All tests passed!** (6 tests).
+* Not verified here: no phone/NFC tag (scan-to-prefill not observed), no VM
+  database (SQL / V8 migration not executed), no JDK/Maven (backend not
+  compiled).
