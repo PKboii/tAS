@@ -561,3 +561,83 @@ as `trap_name` on both sides. One archive at the repository root contains
 * Not verified here: no phone/NFC tag (scan-to-prefill not observed), no VM
   database (SQL / V8 migration not executed), no JDK/Maven (backend not
   compiled).
+
+---
+
+# Round 7 — `totallast changes.zip`
+
+Cumulative archive: every file from `2122026 final changes.zip` (which already
+contains the Round-5 and Round-6 files) plus this round's changes.
+
+## The 403 sync failure (`totallast changes.zip`)
+
+The logs showed push and pull both rejected with **403** while the app was
+still "logged in". Cause: the Spring backend has no authentication entry
+point, so an unauthenticated request on a protected route answers **403**, not
+401. The app's Dio interceptor only refreshed on **401**, so once the 4-hour
+access token expired every sync failed permanently — no pull, therefore no
+traps and no audits on the device, which is why the trap list and the audit
+screens looked empty.
+
+### Backend
+* `config/SecurityConfig.java` — explicit `authenticationEntryPoint` returning
+  **401** `{"error":{"code":"UNAUTHORIZED",...}}` and `accessDeniedHandler`
+  returning 403, using the same envelope as `GlobalExceptionHandler`. Clients
+  can now tell "expired session" apart from "no permission".
+
+### App
+* `data/api/api_client.dart` — `AuthInterceptor`
+  * refreshes on **403 as well as 401** and retries the request once
+    (`extra['authRetried']` guards against loops);
+  * refuses a token that is within 60 s of its stored expiry, so an expired
+    token is never sent;
+  * single-flight refresh (`_refreshing`), because the backend rotates the
+    refresh token — parallel refreshes used to invalidate each other;
+  * clears the stored session and calls `AuthInterceptor.onSessionExpired`
+    when the refresh token is no longer accepted.
+* `main.dart` — registers `onSessionExpired`: shows "Your session expired.
+  Please sign in again." and routes back to `/login` instead of leaving the app
+  on a dead session.
+* `data/repositories/auth_api_repository.dart` — a successful login resets the
+  session-expired flag so a later expiry is reported again.
+* `data/repositories/sync_api_repository.dart`
+  * a 401/403 push no longer counts as a failed attempt (after 10 attempts the
+    entry was parked as `dead` and never pushed again, even after logging in);
+  * remaining batches stop after an auth failure;
+  * `dead` entries whose error was 401/403 are revived to `pending`;
+  * the pull forces a full pull (`sinceEpoch=0`) when the local `traps` table is
+    empty, so a cursor that ran ahead of the data can no longer leave the trap
+    and audit screens permanently blank.
+
+## Trap Name from the tag's "Text" record
+
+Already in the schema and the app, now visible everywhere it matters:
+* `trap_fleet_screen.dart` — the trap row shows **Trap Name** under the Trap ID;
+  search also matches `trap_name`.
+* `inspection_details_screen.dart` — the trap header shows **Trap Name** while
+  inspecting.
+* Registration still fills `trap_name` from the tag's NDEF **Text** record on
+  scan, next to the `nfc_tag_id` UID, and pushes both (`trap_name`,
+  `nfc_tag_id`). `edit_trap_screen.dart` can correct it later.
+
+## DB — one schema
+
+Use `db/vm_install_trap_audit.sql` only. It is the single consolidated schema
+(V1..V8) and already creates:
+
+```sql
+trap_name VARCHAR(255) COMMENT 'Trap name: typed, or read from the NFC tag text',
+INDEX idx_traps_trap_name (trap_name),
+```
+
+No separate `ALTER` is needed for a fresh install. `V8` stays in the Flyway
+folder for a database that is already at V7.
+
+## Verification
+* `flutter analyze --no-pub` (Flutter 3.50.1): **0 errors, 0 warnings**
+  (50 style infos, unchanged).
+* `flutter test`: **All tests passed!** (6 tests).
+* `totallast changes.zip`: 33 files, `unzip -t` clean.
+* Not verified here: no phone/NFC tag (403 recovery and trap-name prefill not
+  observed on a device), no VM database (schema not executed), no JDK/Maven
+  (backend not compiled).
